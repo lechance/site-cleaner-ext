@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "zzkit",
-  "version": "1.26",
+  "version": "1.27",
   "description": "Scheduled site-data cleanup, invert-filter dark mode, and WebRTC IP-leak protection",
   "permissions": [
     "storage",
@@ -19,7 +19,8 @@
   "content_scripts": [{
     "matches": ["<all_urls>"],
     "js": ["content.js"],
-    "run_at": "document_start"
+    "run_at": "document_start",
+    "all_frames": true
   }],
   "action": {
     "default_popup": "popup.html",

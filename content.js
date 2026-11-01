@@ -1,60 +1,4 @@
 (() => {
-  // DevTools guard - overrides site-level restrictions that block DevTools
-  // Must run at document_start to intercept page scripts before they load
-  (function injectDevToolsGuard() {
-    chrome.storage.sync.get('config', (data) => {
-      const config = data.config || {};
-      if (!config.allowDevTools) return;
-
-      // Override addEventListener to prevent pages from blocking DevTools shortcuts
-      const originalAddEventListener = EventTarget.prototype.addEventListener;
-      EventTarget.prototype.addEventListener = function(type, listener, options) {
-        if (type === 'keydown' || type === 'keypress' || type === 'keyup') {
-          const wrappedListener = function(e) {
-            // Check if this is a DevTools shortcut
-            const isDevToolsShortcut = (
-              e.key === 'F12' ||
-              (e.ctrlKey && e.shiftKey && ['I', 'J', 'C'].includes(e.key.toUpperCase()))
-            );
-
-            if (isDevToolsShortcut) {
-              // Don't let pages block these shortcuts
-              e.stopImmediatePropagation();
-              return;
-            }
-
-            return listener.call(this, e);
-          };
-          return originalAddEventListener.call(this, type, wrappedListener, options);
-        }
-        return originalAddEventListener.call(this, type, listener, options);
-      };
-
-      // Override debugger detection
-      try {
-        Object.defineProperty(window, 'debugger', {
-          get: () => undefined,
-          configurable: true
-        });
-      } catch (e) {
-        // Some pages may have already defined this
-      }
-
-      // Override devtools detection
-      try {
-        const devtools = { isOpen: false, orientation: undefined };
-        Object.defineProperty(window, 'devtools', {
-          get: () => devtools,
-          configurable: true
-        });
-      } catch (e) {
-        // Some pages may have already defined this
-      }
-
-      console.log('[zzkit] DevTools guard enabled');
-    });
-  })();
-
   function deleteAllIndexedDB() {
     return new Promise((resolve) => {
       const req = indexedDB.webkitGetDatabaseNames
@@ -119,12 +63,47 @@
   const DARK_INVERT = 'filter:invert(1)hue-rotate(180deg)!important';
   const MEDIA = 'img,video,canvas,iframe,picture,embed,object';
   const NOT_MEDIA = ':not(img):not(video):not(canvas):not(iframe):not(picture):not(embed):not(object)';
+  const MEDIA_REINVERT =
+    `${MEDIA},svg:not([role="img"]),[style*="background-image"],[role="img"]{${DARK_INVERT}}` +
+    `[style*="background-image"] ${NOT_MEDIA},[role="img"] ${NOT_MEDIA}{${DARK_INVERT}}`;
+  // Regions whose original background is dark are re-inverted so they stay dark
+  // instead of flipping to white. The doubled attribute boosts specificity so the
+  // `filter:none` reset beats the media/text re-invert rules inside the region.
+  const KEEP_DARK_CSS =
+    `[data-zzkit-keep-dark]{${DARK_INVERT}}` +
+    `[data-zzkit-keep-dark][data-zzkit-keep-dark] *{filter:none!important}` +
+    // Form controls inside a preserved dark region should keep a dark UA scheme
+    // (the global FORM_CSS forces light for the inverted page).
+    `[data-zzkit-keep-dark] input,[data-zzkit-keep-dark] textarea,` +
+    `[data-zzkit-keep-dark] select,[data-zzkit-keep-dark] button{color-scheme:dark!important}`;
+  // Force UA form widgets/scrollbars to the light scheme so the page invert turns
+  // them dark, keeping input text readable.
+  const FORM_CSS = 'input,textarea,select,button{color-scheme:light!important}';
+  const SHADOW_DARK_CSS =
+    MEDIA_REINVERT +
+    KEEP_DARK_CSS +
+    // If the shadow host itself is a preserved dark region, its shadow content
+    // is already restored by the host's re-invert — cancel all extra filters.
+    `:host([data-zzkit-keep-dark]) *{filter:none!important}` +
+    FORM_CSS;
+  const EXCLUDED = 'img,video,canvas,iframe,picture,embed,object,svg,input,textarea,select,button,html,body';
+  const MAX_REGION_MARKS = 500;
+  const MAX_SCAN_ELEMENTS = 6000;
+  const MIN_REGION_AREA = 1200; // px² — skip tiny chips/buttons
+  const SCAN_DEBOUNCE = 400;
+  const MIN_SCAN_INTERVAL = 1500;
+  const RECHECK_DEBOUNCE = 500;
 
-  let invertStyle = null; // dark: filter + media/text re-invert | light: html{color-scheme:light}
-  let bgStyle = null;     // dark only: html/body background override
-  let themeToken = 0;     // bumped on every injectTheme(); stale async measurements bail
+  let invertStyle = null;
+  let bgStyle = null;
+  let themeToken = 0;
   let darkEnabled = false;
-  let bootFilterApplied = false; // true when synchronous dark filter was set at document_start
+  let bootFilterApplied = false;
+  let regionObserver = null;
+  let scanTimer = null;
+  let recheckTimer = null;
+  let lastScan = 0;
+  let shadowInjections = []; // { root, style }
 
   function makeStyle(css) {
     const s = document.createElement('style');
@@ -139,6 +118,7 @@
   function removeStyles() {
     if (invertStyle) { invertStyle.remove(); invertStyle = null; }
     if (bgStyle) { bgStyle.remove(); bgStyle = null; }
+    removeShadowStyles();
   }
 
   // Dark CSS lives in two <style> elements so the background override can be
@@ -146,31 +126,30 @@
   // getComputedStyle().backgroundColor is unaffected by the filter property, so
   // the invert can stay applied during the measurement.
   function applyDarkFilter() {
-    removeStyles(); // clean up any existing styles (boot filter, prior dark, etc.)
-    invertStyle = makeStyle(
-      `html{${DARK_INVERT}}` +
-      `${MEDIA},svg:not([role="img"]),[style*="background-image"],[role="img"]{${DARK_INVERT}}` +
-      // Text inside re-inverted containers is flipped back to black by the rule above;
-      // re-invert it so originally-black text renders light again. Skip the media elements.
-      `[style*="background-image"] ${NOT_MEDIA},[role="img"] ${NOT_MEDIA}{${DARK_INVERT}}`
-    );
+    removeStyles();
+    invertStyle = makeStyle(`html{${DARK_INVERT}}` + MEDIA_REINVERT + KEEP_DARK_CSS + FORM_CSS);
     bgStyle = makeStyle(`html{background:${LIGHT_BG}!important}body{background:${LIGHT_BG}!important}`);
     appendStyle(invertStyle);
     appendStyle(bgStyle);
+    injectShadowStyles();
+    scheduleRegionScan();
   }
 
   function applyLightFilter() {
-    removeStyles(); // clean up any existing styles
+    removeStyles();
     invertStyle = makeStyle('html{color-scheme:light}');
     appendStyle(invertStyle);
   }
 
   function injectTheme(theme) {
-    if (!bootFilterApplied) removeStyles();
+    const keepBoot = bootFilterApplied && theme === 'dark';
     bootFilterApplied = false;
+    if (!keepBoot) removeStyles();
     themeToken++;
     if (theme === 'system') {
       darkEnabled = false;
+      clearRegionMarks();
+      stopRegionObserver();
       delete document.documentElement.dataset.theme;
       document.documentElement.style.colorScheme = '';
       return;
@@ -178,7 +157,14 @@
     darkEnabled = theme === 'dark';
     document.documentElement.dataset.theme = theme;
     document.documentElement.style.colorScheme = theme;
-    if (theme === 'light') { applyLightFilter(); return; }
+    if (theme === 'light') {
+      clearRegionMarks();
+      stopRegionObserver();
+      applyLightFilter();
+      return;
+    }
+    // Dark mode: keep the region scanner running so theme flips are re-detected.
+    startRegionObserver();
     // OS light: apply immediately at document_start (avoids a white flash), then
     // back off at ready if the page turns out natively dark.
     if (!OS_DARK_MQ.matches) applyDarkFilter();
@@ -195,27 +181,14 @@
       // Wait for load so the measurement reads real (non-transparent) colors.
       window.addEventListener('load', cb, { once: true });
     } else {
-      // Already complete — the page is fully rendered; just let the current
-      // style recalc settle before measuring.
+      // Already complete — let the current style recalc settle before measuring.
       requestAnimationFrame(() => requestAnimationFrame(cb));
     }
   }
 
   function scheduleThemeMeasurement() {
     const token = themeToken;
-    const check = () => {
-      if (token !== themeToken) return;
-      if (!darkEnabled) return;
-      const looks = pageLooksDark();
-      if (looks === 'dark') {
-        // Site already renders dark — leave it alone (data-theme/color-scheme stay).
-        removeStyles();
-      } else if (looks === 'light' && !invertStyle) {
-        // OS-dark branch: page is light, invert now.
-        applyDarkFilter();
-      }
-      // 'light' with invertStyle present, or 'unknown' — keep the current state.
-    };
+    const check = () => evaluate(token);
     whenReady(check);
     // Re-check once the page is fully loaded: a measurement that ran too early
     // (before the page's background applied) reads transparent and can wrongly
@@ -223,6 +196,27 @@
     if (document.readyState !== 'complete') {
       window.addEventListener('load', check, { once: true });
     }
+  }
+
+  function evaluate(token) {
+    if (token !== undefined && token !== themeToken) return;
+    if (!darkEnabled) return;
+    const looks = pageLooksDark();
+    if (looks === 'dark') {
+      // Site already renders dark — leave it alone (data-theme/color-scheme stay).
+      // Only tear down once; the observer keeps running so a later light theme
+      // flip is re-detected.
+      if (invertStyle) {
+        removeStyles();
+        clearRegionMarks();
+      }
+    } else if (looks === 'light' && !invertStyle) {
+      // OS-dark branch: page is light, invert now.
+      applyDarkFilter();
+    } else if (invertStyle) {
+      scheduleRegionScan();
+    }
+    // 'light' with invertStyle present, or 'unknown' — keep the current state.
   }
 
   // Returns 'dark' | 'light' | 'unknown'. 'unknown' means the page is still
@@ -234,21 +228,15 @@
     const hadBgStyle = !!bgStyle;
     if (hadBgStyle) bgStyle.remove(); // drop our override so we read the page's real color
     try {
-      let bg = opaqueBg(document.body) || opaqueBg(root);
-      if (!bg) {
-        // Background may be painted by a nested container (common in SPA shells
-        // such as OneDrive). Sample the viewport centre and walk up to the first
-        // opaque ancestor.
-        const w = window.innerWidth;
-        const h = window.innerHeight;
-        const el = w > 0 && h > 0
-          ? document.elementFromPoint(Math.floor(w / 2), Math.floor(h / 2))
-          : null;
-        for (let node = el; node && !bg; node = node.parentElement) {
-          bg = opaqueBg(node);
+      const samples = sampleBackgrounds();
+      if (samples.length) {
+        let dark = 0;
+        for (const bg of samples) {
+          if (luminance(bg) < DARK_THRESHOLD) dark++;
         }
+        // Majority vote so a dark overlay/modal doesn't misclassify a light page.
+        return dark * 2 >= samples.length ? 'dark' : 'light';
       }
-      if (bg) return luminance(bg) < DARK_THRESHOLD ? 'dark' : 'light';
 
       // Nothing opaque — fall back to the page's own color-scheme. 'dark' is an
       // explicit native-dark signal; 'light dark' is ambiguous (the page may
@@ -265,6 +253,33 @@
       root.style.colorScheme = savedScheme;
       if (hadBgStyle) appendStyle(bgStyle);
     }
+  }
+
+  // Sample the painted background at several viewport points and walk up to the
+  // first opaque ancestor. This catches backgrounds painted on a nested SPA
+  // container (e.g. OneDrive) instead of only body/html.
+  function sampleBackgrounds() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    if (!w || !h) return [];
+    const points = [
+      [0.5, 0.5], [0.25, 0.5], [0.75, 0.5], [0.5, 0.25], [0.5, 0.75],
+    ];
+    const out = [];
+    for (const [fx, fy] of points) {
+      const el = document.elementFromPoint(
+        Math.floor(w * fx),
+        Math.floor(h * fy)
+      );
+      let node = el;
+      let bg = null;
+      while (node && !bg) {
+        bg = opaqueBg(node);
+        node = node.parentElement;
+      }
+      if (bg) out.push(bg);
+    }
+    return out;
   }
 
   function opaqueBg(el) {
@@ -295,6 +310,163 @@
     return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
   }
 
+  // ---- Dark-region preservation -------------------------------------------
+  // Mark the outermost elements whose own background is already dark so they
+  // keep their original look (dark stays dark) instead of inverting to white.
+
+  function scheduleRegionScan() {
+    if (!darkEnabled || !invertStyle) return;
+    clearTimeout(scanTimer);
+    // Debounce bursts, and never scan more than once per MIN_SCAN_INTERVAL —
+    // dynamic pages mutate constantly and a full scan reads computed styles.
+    const delay = Math.max(SCAN_DEBOUNCE, MIN_SCAN_INTERVAL - (Date.now() - lastScan));
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      lastScan = Date.now();
+      const run = () => scanDarkRegions();
+      if (window.requestIdleCallback) {
+        requestIdleCallback(run, { timeout: 1000 });
+      } else {
+        run();
+      }
+    }, delay);
+  }
+
+  function scanDarkRegions() {
+    if (!darkEnabled || !invertStyle) return;
+    // Collect roots once: inject their styles, clear old marks, then scan both
+    // the document and every open shadow root.
+    const roots = injectShadowStyles();
+    clearMarksIn(document);
+    for (const root of roots) clearMarksIn(root);
+    scanRoot(document.body);
+    for (const root of roots) scanRoot(root);
+  }
+
+  function scanRoot(root) {
+    if (!root || !root.querySelectorAll) return;
+    let marks = 0;
+    let seen = 0;
+    const els = root.querySelectorAll('*');
+    for (const el of els) {
+      if (marks >= MAX_REGION_MARKS || seen >= MAX_SCAN_ELEMENTS) break;
+      seen++;
+      if (el.hasAttribute('data-zzkit-keep-dark')) continue;
+      if (el.closest('[data-zzkit-keep-dark]')) continue; // inside an already-kept region
+      if (el.matches(EXCLUDED)) continue;
+      const bg = opaqueBg(el);
+      if (!bg || luminance(bg) >= DARK_THRESHOLD) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width * r.height < MIN_REGION_AREA) continue;
+      el.setAttribute('data-zzkit-keep-dark', '');
+      marks++;
+    }
+  }
+
+  function clearRegionMarks() {
+    clearMarksIn(document);
+    const roots = [];
+    collectShadowRoots(document.documentElement, roots);
+    for (const root of roots) clearMarksIn(root);
+  }
+
+  function clearMarksIn(root) {
+    if (!root || !root.querySelectorAll) return;
+    for (const el of root.querySelectorAll('[data-zzkit-keep-dark]')) {
+      el.removeAttribute('data-zzkit-keep-dark');
+    }
+  }
+
+  // ---- Shadow DOM ----------------------------------------------------------
+  // The html invert reaches shadow content, but stylesheet re-invert rules do
+  // not cross shadow boundaries — inject the re-invert/keep-dark CSS into each
+  // open shadow root.
+
+  function collectShadowRoots(node, out) {
+    if (!node || !node.children) return;
+    for (const el of node.children) {
+      if (el.shadowRoot) {
+        out.push(el.shadowRoot);
+        collectShadowRoots(el.shadowRoot, out);
+      }
+      collectShadowRoots(el, out);
+    }
+  }
+
+  function injectShadowStyles() {
+    const roots = [];
+    collectShadowRoots(document.documentElement, roots);
+    for (const root of roots) {
+      if (root.__zzkitDarkStyle) continue;
+      const style = makeStyle(SHADOW_DARK_CSS);
+      root.appendChild(style);
+      root.__zzkitDarkStyle = style;
+      shadowInjections.push({ root, style });
+    }
+    return roots;
+  }
+
+  function removeShadowStyles() {
+    for (const { root, style } of shadowInjections) {
+      style.remove();
+      if (root.__zzkitDarkStyle === style) delete root.__zzkitDarkStyle;
+    }
+    shadowInjections = [];
+  }
+
+  // ---- Theme-change observer ----------------------------------------------
+  // Re-evaluate when the site flips theme or mounts content late. We observe
+  // html class (not our own data-theme/style writes) and the body subtree.
+
+  let bodyObserved = false;
+  let bodyObserverPending = false;
+
+  function startRegionObserver() {
+    if (!regionObserver) {
+      regionObserver = new MutationObserver(() => scheduleRecheck());
+      if (document.documentElement) {
+        regionObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['class'],
+        });
+      }
+    }
+    if (document.body) {
+      if (!bodyObserved) {
+        regionObserver.observe(document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class', 'style', 'data-theme', 'data-color-mode'],
+        });
+        bodyObserved = true;
+      }
+    } else if (!bodyObserverPending) {
+      // The config read can resolve before <body> exists (document_start).
+      bodyObserverPending = true;
+      document.addEventListener('DOMContentLoaded', () => {
+        bodyObserverPending = false;
+        if (darkEnabled) startRegionObserver();
+      }, { once: true });
+    }
+  }
+
+  function stopRegionObserver() {
+    if (regionObserver) {
+      regionObserver.disconnect();
+      regionObserver = null;
+    }
+    bodyObserved = false;
+  }
+
+  function scheduleRecheck() {
+    clearTimeout(recheckTimer);
+    recheckTimer = setTimeout(() => {
+      recheckTimer = null;
+      evaluate();
+    }, RECHECK_DEBOUNCE);
+  }
+
   // Re-decide when the OS theme flips: a page that follows the OS re-renders, so
   // back off (un-invert) or apply accordingly.
   OS_DARK_MQ.addEventListener('change', () => {
@@ -318,12 +490,17 @@
   bootFilterApplied = true;
 
   (async () => {
-    const data = await chrome.storage.sync.get('config');
-    const config = data.config || {};
-    if (!config.darkMode) {
-      removeStyles(); // Light mode — remove the synchronous dark filter
-    } else {
-      injectTheme('dark'); // bootFilterApplied → skips removeStyles(); measurement decides next
+    try {
+      const data = await chrome.storage.sync.get('config');
+      const config = data.config || {};
+      if (!config.darkMode) {
+        removeStyles(); // Light mode — remove the synchronous dark filter
+      } else {
+        injectTheme('dark'); // bootFilterApplied → skips removeStyles(); measurement decides next
+      }
+    } catch {
+      // Storage unavailable (e.g. extension reloaded mid-page): keep the boot
+      // filter rather than flashing white; the next storage event will correct it.
     }
   })();
 
